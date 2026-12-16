@@ -12,18 +12,14 @@ const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
 const OPTIMA_BASE_URL = (process.env.OPTIMA_BASE_URL || 'https://optimapaybridge.co.ke/api/v1').replace(/\/+$/, '');
 const OPTIMA_API_KEY = process.env.OPTIMA_API_KEY || '';
 const DEFAULT_PAYMENT_ACCOUNT_ID = Number(process.env.OPTIMA_PAYMENT_ACCOUNT_ID);
-const ADMIN_SECRET = process.env.ADMIN_SECRET || '';
 const OPTIMA_TIMEOUT_MS = Number(process.env.OPTIMA_TIMEOUT_MS) || 45000;
 
 if (!OPTIMA_API_KEY || OPTIMA_API_KEY === 'your_actual_api_key_here') {
   console.warn('[WARN] OPTIMA_API_KEY is missing or still set to placeholder.');
 }
-if (!ADMIN_SECRET || ADMIN_SECRET === 'your_generated_admin_secret_here') {
-  console.warn('[WARN] ADMIN_SECRET is missing or still set to placeholder.');
-}
 
 // ============================================================================
-// In-Memory Transaction Store
+// Optional In-Memory Cache (Backup metadata; live truth comes from OptimaPayBridge)
 // ============================================================================
 const transactions = new Map();
 
@@ -34,7 +30,7 @@ app.use(
   cors({
     origin: CORS_ORIGIN === '*' ? '*' : CORS_ORIGIN.split(',').map((o) => o.trim()),
     methods: ['GET', 'POST', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-admin-secret']
+    allowedHeaders: ['Content-Type', 'Authorization']
   })
 );
 app.use(express.json({ limit: '100kb' }));
@@ -104,7 +100,7 @@ async function callOptimaApi(path, options = {}) {
       headers: {
         Authorization: `Bearer ${OPTIMA_API_KEY}`,
         Accept: 'application/json',
-        'Content-Type': 'application/json',
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
         ...(options.headers || {})
       },
       signal: AbortSignal.timeout(OPTIMA_TIMEOUT_MS)
@@ -140,7 +136,7 @@ async function callOptimaApi(path, options = {}) {
 // ============================================================================
 
 /**
- * Health check endpoint (useful for Render health checks & waking the server)
+ * Health check endpoint
  */
 app.get('/', (req, res) => {
   res.status(200).json({
@@ -148,8 +144,7 @@ app.get('/', (req, res) => {
     service: 'OptimaPayBridge Backend',
     endpoints: {
       initiatePayment: 'POST /pay',
-      checkStatus: 'GET /status/:reference',
-      confirmPayment: 'POST /confirm'
+      checkStatus: 'GET /status/:reference'
     }
   });
 });
@@ -259,112 +254,102 @@ app.post('/pay', async (req, res, next) => {
 });
 
 /**
- * 2. Check Payment Status by Transaction Reference
+ * 2. Check Live Payment Status on OptimaPayBridge
+ * Uses GET /api/v1/payments/{reference} (works with API-... reference OR ws_CO_... checkout_request_id)
  * Supports GET /status/:reference and GET /status?reference=API-...
  */
-function handleStatusCheck(req, res) {
-  const reference = (req.params.reference || req.query.reference || '').trim();
+async function handleStatusCheck(req, res, next) {
+  try {
+    const reference = (req.params.reference || req.query.reference || '').trim();
 
-  if (!reference) {
-    return res.status(400).json({
+    if (!reference) {
+      return res.status(400).json({
+        success: false,
+        error: 'MISSING_REFERENCE',
+        message: 'Transaction reference is required (e.g., GET /status/API-CE2R1ZQOTCYOFPA7).'
+      });
+    }
+
+    if (reference.length > 100 || !/^[A-Za-z0-9_-]+$/.test(reference)) {
+      return res.status(422).json({
+        success: false,
+        error: 'INVALID_REFERENCE',
+        message: 'Invalid transaction reference format.'
+      });
+    }
+
+    const cached = transactions.get(reference) || {};
+
+    // Query OptimaPayBridge live status endpoint: GET /api/v1/payments/{reference}
+    const { httpStatus, data } = await callOptimaApi(
+      `/payments/${encodeURIComponent(reference)}`,
+      { method: 'GET' }
+    );
+
+    if (httpStatus === 200 && data && data.success && data.data) {
+      const remote = data.data;
+      const status = String(remote.status || 'pending').toLowerCase();
+
+      const record = {
+        ...cached,
+        id: remote.id ?? cached.id ?? null,
+        reference: remote.reference || reference,
+        order_id: cached.order_id || null,
+        status,
+        amount: remote.amount ?? cached.amount ?? null,
+        fee: remote.fee ?? null,
+        currency: remote.currency || cached.currency || 'KES',
+        phone: remote.phone || cached.phone || null,
+        payment_account_id: remote.payment_account_id ?? cached.payment_account_id ?? null,
+        checkout_request_id: remote.checkout_request_id || null,
+        merchant_request_id: remote.merchant_request_id || null,
+        mpesa_receipt: remote.mpesa_receipt || null,
+        result_code: remote.result_code ?? null,
+        result_desc: remote.result_desc || null,
+        failure_reason: status === 'failed' ? (remote.result_desc || 'Payment failed or was cancelled.') : null,
+        completed_at: remote.completed_at || null,
+        created_at: remote.created_at || cached.created_at || null,
+        updated_at: remote.updated_at || new Date().toISOString()
+      };
+
+      transactions.set(record.reference, record);
+
+      return res.status(200).json({
+        success: true,
+        paid: status === 'completed',
+        message:
+          status === 'completed'
+            ? 'Payment completed.'
+            : status === 'failed'
+              ? (remote.result_desc || 'Payment failed or was cancelled.')
+              : 'Payment is still pending confirmation.',
+        data: record
+      });
+    }
+
+    if (httpStatus === 404) {
+      return res.status(404).json({
+        success: false,
+        error: 'TRANSACTION_NOT_FOUND',
+        message: data.message || `No transaction found for reference ${reference}.`
+      });
+    }
+
+    const clientStatus = httpStatus === 401 ? 502 : (httpStatus >= 400 && httpStatus < 600 ? httpStatus : 502);
+    return res.status(clientStatus).json({
       success: false,
-      error: 'MISSING_REFERENCE',
-      message: 'Transaction reference is required (e.g., GET /status/API-CE2R1ZQOTCYOFPA7).'
+      error: httpStatus === 401 ? 'GATEWAY_AUTH_ERROR' : (data.error || 'STATUS_CHECK_FAILED'),
+      message: httpStatus === 401
+        ? 'Payment gateway authentication failed.'
+        : (data.message || 'Unable to retrieve transaction status from payment gateway.')
     });
+  } catch (err) {
+    next(err);
   }
-
-  if (reference.length > 100 || !/^[A-Za-z0-9_-]+$/.test(reference)) {
-    return res.status(422).json({
-      success: false,
-      error: 'INVALID_REFERENCE',
-      message: 'Invalid transaction reference format.'
-    });
-  }
-
-  const record = transactions.get(reference);
-
-  if (!record) {
-    return res.status(404).json({
-      success: false,
-      error: 'TRANSACTION_NOT_FOUND',
-      message: `No transaction found on this server for reference ${reference}.`
-    });
-  }
-
-  return res.status(200).json({
-    success: true,
-    paid: record.status === 'completed',
-    message:
-      record.status === 'completed'
-        ? 'Payment completed.'
-        : record.status === 'failed'
-          ? 'Payment failed or was cancelled.'
-          : 'Payment is still pending confirmation.',
-    data: record
-  });
 }
 
 app.get('/status', handleStatusCheck);
 app.get('/status/:reference', handleStatusCheck);
-
-/**
- * 3. Confirm or Fail a Payment (from OptimaPayBridge SMS/WhatsApp notification or admin)
- * Header: x-admin-secret: <ADMIN_SECRET>
- * Body: { "reference": "API-CE2R1ZQOTCYOFPA7", "status": "completed", "mpesa_receipt": "SGR412XYZ" }
- */
-app.post('/confirm', (req, res) => {
-  const providedSecret = req.headers['x-admin-secret'] || '';
-  if (!ADMIN_SECRET || providedSecret !== ADMIN_SECRET) {
-    return res.status(401).json({
-      success: false,
-      error: 'UNAUTHORIZED',
-      message: 'Invalid or missing x-admin-secret header.'
-    });
-  }
-
-  const { reference, status = 'completed', mpesa_receipt = null } = req.body || {};
-
-  if (!reference || typeof reference !== 'string') {
-    return res.status(422).json({
-      success: false,
-      error: 'VALIDATION_ERROR',
-      message: 'Transaction reference is required.'
-    });
-  }
-
-  if (!['completed', 'failed'].includes(status)) {
-    return res.status(422).json({
-      success: false,
-      error: 'VALIDATION_ERROR',
-      message: 'Status must be either "completed" or "failed".'
-    });
-  }
-
-  const existing = transactions.get(reference.trim());
-  if (!existing) {
-    return res.status(404).json({
-      success: false,
-      error: 'TRANSACTION_NOT_FOUND',
-      message: `No pending transaction found for reference ${reference.trim()}.`
-    });
-  }
-
-  const updated = {
-    ...existing,
-    status,
-    mpesa_receipt: status === 'completed' ? (mpesa_receipt || existing.mpesa_receipt) : null,
-    updated_at: new Date().toISOString()
-  };
-
-  transactions.set(reference.trim(), updated);
-
-  return res.status(200).json({
-    success: true,
-    paid: updated.status === 'completed',
-    message: `Transaction ${updated.reference} marked as ${updated.status}.`,
-    data: updated
-  });
-});
 
 // ============================================================================
 // 404 & Global Error Handlers
